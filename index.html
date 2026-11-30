@@ -2770,6 +2770,7 @@
                   <span class="px-2 py-0.5 rounded-md bg-nr-card border border-nr-border text-[10px] font-extrabold text-slate-300">#${posInShift + 1}</span>
                   <span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold text-white" style="background:${compColor}">${escapeHtml(compName)}</span>
                   ${transferredBadge}
+                  ${(() => { const ci = getContinuationInfo(s); return ci && ci.exists ? `<button type="button" onclick="selectSchedCalendarDay('${ci.date}')" class="px-2 py-0.5 rounded-md bg-sky-500/20 border border-sky-500/40 text-sky-300 text-[10px] font-bold hover:bg-sky-500/30" title="Ir al día siguiente">➡ Continúa el ${escapeHtml(ci.date)} · Ver</button>` : ''; })()}
                   ${s.continuedFromId ? `<span class="px-2 py-0.5 rounded-md bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 text-[10px] font-bold">↪ Continuación</span>` : ''}
                   <span class="text-[11px] text-slate-400 font-semibold">${escapeHtml(s.startTime || '08:00')} - ${escapeHtml(s.endTime || '16:00')} (${Number(s.totalHours) || 0}h)</span>
                 </div>
@@ -2781,6 +2782,7 @@
                   <button type="button" onclick="moveScheduleOrder('${s.id}', -1)" ${canMoveUp ? '' : 'disabled'} class="px-2 py-1 text-[11px] font-extrabold transition ${canMoveUp ? 'text-white hover:bg-nr-blue/30' : 'text-slate-600 cursor-not-allowed'}" title="Subir posición">⬆</button>
                   <button type="button" onclick="moveScheduleOrder('${s.id}', 1)" ${canMoveDown ? '' : 'disabled'} class="px-2 py-1 text-[11px] font-extrabold border-l border-nr-border transition ${canMoveDown ? 'text-white hover:bg-nr-blue/30' : 'text-slate-600 cursor-not-allowed'}" title="Bajar posición">⬇</button>
                 </div>
+                ${(() => { const ci = getContinuationInfo(s); const st = String(s.status || '').toUpperCase(); return (st !== 'CANCELLED' && !(ci && ci.exists)) ? `<button type="button" onclick="markScheduleContinuesTomorrow('${s.id}')" class="px-2.5 py-1 rounded-lg bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/40 text-[11px] font-bold text-sky-300" title="Crear este mismo trabajo mañana automáticamente">➡ Continúa mañana</button>` : ''; })()}
                 <button type="button" onclick="openCopyScheduleModal('${s.id}')" class="px-2.5 py-1 rounded-lg bg-nr-card hover:bg-amber-950/60 border border-amber-500/40 text-[11px] font-bold text-amber-300" title="Copiar este trabajo/horario a otra fecha o mismo día">📋 Copiar</button>
                 <button type="button" onclick="protectedAction(() => transferSingleScheduleToJob('${s.id}'))" class="px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-[11px] font-bold text-emerald-300">⚡ A Nómina</button>
                 <button type="button" onclick="openScheduleModal('${s.id}')" class="px-2.5 py-1 rounded-lg bg-nr-card hover:bg-slate-800 border border-nr-border text-[11px] font-bold text-nr-blueBright">Editar</button>
@@ -3161,18 +3163,48 @@
       };
     }
 
-    // Si el estado es "CONTINUES TOMORROW", crea (o actualiza) el mismo trabajo al día siguiente
-    function syncScheduleContinuation(parentId) {
-      if (!Array.isArray(state.schedules)) return;
-      const parent = state.schedules.find(s => s.id === parentId);
-      if (!parent) return;
-      const child = parent.continuationId ? state.schedules.find(s => s.id === parent.continuationId) : null;
-      const normAddr = (a) => String(a || '').trim().toLowerCase();
+    // ---------- CONTINÚA MAÑANA ----------
+    function isContinuesTomorrowStatus(st) {
+      return String(st || '').trim().toUpperCase() === 'CONTINUES TOMORROW';
+    }
 
-      if (parent.status === 'CONTINUES TOMORROW') {
-        const nextD = parseISODate(parent.date);
-        nextD.setDate(nextD.getDate() + 1);
-        const nextDate = formatDateISO(nextD);
+    function getNextDayStr(dateStr) {
+      const d = parseISODate(dateStr);
+      d.setDate(d.getDate() + 1);
+      return formatDateISO(d);
+    }
+
+    // Busca un trabajo equivalente (misma empresa, dirección y turno) en el día siguiente
+    function findNextDayEquivalentSchedule(parent) {
+      const nextDate = getNextDayStr(parent.date);
+      const normAddr = (a) => String(a || '').trim().toLowerCase();
+      return (state.schedules || []).find(s =>
+        s.id !== parent.id && s.date === nextDate && s.companyId === parent.companyId &&
+        (s.shift || 'DAY') === (parent.shift || 'DAY') && normAddr(s.address) === normAddr(parent.address) &&
+        String(s.status || '').toUpperCase() !== 'CANCELLED'
+      ) || null;
+    }
+
+    // Info para mostrar en la tarjeta: ¿a qué día continúa y ya existe?
+    function getContinuationInfo(s) {
+      if (!isContinuesTomorrowStatus(s.status)) return null;
+      const linked = s.continuationId ? (state.schedules || []).find(x => x.id === s.continuationId) : null;
+      if (linked) return { date: linked.date, exists: true };
+      const eq = findNextDayEquivalentSchedule(s);
+      if (eq) return { date: eq.date, exists: true };
+      return { date: getNextDayStr(s.date), exists: false };
+    }
+
+    // Si el estado es "CONTINUES TOMORROW", crea (o actualiza) el mismo trabajo al día siguiente.
+    // Devuelve { action, date } para que quien lo llame muestre un mensaje claro.
+    function syncScheduleContinuation(parentId) {
+      if (!Array.isArray(state.schedules)) return { action: 'none' };
+      const parent = state.schedules.find(s => s.id === parentId);
+      if (!parent) return { action: 'none' };
+      const child = parent.continuationId ? state.schedules.find(s => s.id === parent.continuationId) : null;
+
+      if (isContinuesTomorrowStatus(parent.status)) {
+        const nextDate = getNextDayStr(parent.date);
         const copyWorkers = () => (parent.assignedWorkers || []).map((aw, i) => ({
           ...aw,
           entryId: `slot_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`
@@ -3191,17 +3223,15 @@
             child.notes = parent.notes;
             child.assignedWorkers = copyWorkers();
             child.workerIds = child.assignedWorkers.map(a => a.workerId).filter(Boolean);
+            return { action: 'updated', date: nextDate };
           }
-          return;
+          return { action: 'exists', date: child.date };
         }
 
-        const duplicate = state.schedules.find(s =>
-          s.id !== parent.id && s.date === nextDate && s.companyId === parent.companyId &&
-          (s.shift || 'DAY') === (parent.shift || 'DAY') && normAddr(s.address) === normAddr(parent.address)
-        );
+        const duplicate = findNextDayEquivalentSchedule(parent);
         if (duplicate) {
-          showToast(`ℹ️ Ya existe este trabajo el ${nextDate}; no se duplicó`);
-          return;
+          parent.continuationId = duplicate.id;
+          return { action: 'exists', date: duplicate.date };
         }
 
         const newChild = {
@@ -3223,15 +3253,40 @@
         newChild.workerIds = newChild.assignedWorkers.map(a => a.workerId).filter(Boolean);
         state.schedules.push(newChild);
         parent.continuationId = newChild.id;
-        showToast(`➡️ Trabajo continuado automáticamente el ${nextDate}`);
-      } else if (child) {
+        return { action: 'created', date: nextDate };
+      }
+
+      if (child) {
         // El estado dejó de ser "continúa": se quita la copia automática solo si nadie la tocó
+        let removedDate = null;
         if (child.autoContinued && !child.transferredJobId) {
+          removedDate = child.date;
           state.schedules = state.schedules.filter(s => s.id !== child.id);
-          showToast('↩️ Se quitó la continuación automática del día siguiente');
         }
         delete parent.continuationId;
+        if (removedDate) return { action: 'removed', date: removedDate };
       }
+      return { action: 'none' };
+    }
+
+    function describeContinuationResult(res) {
+      if (!res) return '';
+      if (res.action === 'created') return `➡️ Continúa mañana: trabajo creado el ${res.date}`;
+      if (res.action === 'updated') return `➡️ Continuación del ${res.date} actualizada`;
+      if (res.action === 'exists') return `➡️ Ya existe este trabajo el ${res.date}`;
+      if (res.action === 'removed') return `↩️ Se quitó la continuación del ${res.date}`;
+      return '';
+    }
+
+    // Botón rápido en la tarjeta: marca "Continúa mañana" sin abrir el formulario
+    function markScheduleContinuesTomorrow(schedId) {
+      const s = (state.schedules || []).find(x => x.id === schedId);
+      if (!s) return;
+      s.status = 'CONTINUES TOMORROW';
+      const res = syncScheduleContinuation(s.id);
+      saveState();
+      renderSchedulesView();
+      showToast(describeContinuationResult(res) || '➡️ Marcado como continúa mañana');
     }
 
     function saveSchedule(event) {
@@ -3249,7 +3304,7 @@
       } else {
         state.schedules.push(data);
       }
-      syncScheduleContinuation(data.id);
+      const contResult = syncScheduleContinuation(data.id);
       schedSelectedDateStr = data.date;
       const dt = parseISODate(data.date);
       schedCalendarYear = dt.getFullYear();
@@ -3258,7 +3313,8 @@
       saveState();
       closeScheduleModal();
       renderSchedulesView();
-      showToast('✅ Horario guardado');
+      const contMsg = describeContinuationResult(contResult);
+      showToast(contMsg ? `✅ Horario guardado · ${contMsg}` : '✅ Horario guardado');
     }
 
     function confirmDeleteSchedule(schedId) {
@@ -3360,10 +3416,15 @@
       const data = collectScheduleFormData();
       const existingIdx = (state.schedules || []).findIndex(s => s.id === data.id);
       if (existingIdx >= 0) {
+        const prevSched = state.schedules[existingIdx];
+        if (prevSched.continuationId) data.continuationId = prevSched.continuationId;
+        if (prevSched.continuedFromId) data.continuedFromId = prevSched.continuedFromId;
+        data.autoContinued = false;
         state.schedules[existingIdx] = data;
       } else {
         state.schedules.push(data);
       }
+      const contResultTransfer = syncScheduleContinuation(data.id);
       const newJob = buildJobFromSchedule(data);
       state.jobs.push(newJob);
       data.transferredJobId = newJob.id;
@@ -3377,7 +3438,8 @@
       saveState();
       closeScheduleModal();
       refreshAllViews();
-      showToast('⚡ Horario guardado y transferido a Nómina');
+      const contMsgTransfer = describeContinuationResult(contResultTransfer);
+      showToast(contMsgTransfer ? `⚡ Guardado y transferido a Nómina · ${contMsgTransfer}` : '⚡ Horario guardado y transferido a Nómina');
     }
 
     function transferAllDaySchedulesToJobs() {

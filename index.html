@@ -170,6 +170,9 @@
         <button type="button" onclick="protectedAction(() => document.getElementById('import-json-input').click())" class="px-3 py-2 rounded-xl bg-nr-elevated hover:bg-slate-800 border border-nr-border text-xs font-medium text-slate-200 flex items-center gap-1.5 transition" title="Restaurar copia de seguridad (Requiere contraseña)">
           <span>🔒⬆ Restaurar</span>
         </button>
+        <button type="button" onclick="protectedAction(restoreLatestSafetyBackup)" class="px-3 py-2 rounded-xl bg-nr-elevated hover:bg-slate-800 border border-nr-border text-xs font-medium text-slate-200 flex items-center gap-1.5 transition" title="Volver al estado anterior guardado automáticamente (antes de pasar a nómina o de recibir datos de Firebase)">
+          <span>🔒↩ Copia auto</span>
+        </button>
         <input type="file" id="import-json-input" accept=".json" class="hidden" onchange="importBackupJSON(event)" />
       </div>
     </div>
@@ -867,7 +870,7 @@
     </div>
   </div>
 
-  <!-- MODAL DE CONTRASEÑA ADMINISTRADOR (24111690) -->
+  <!-- MODAL DE CONTRASEÑA ADMINISTRADOR -->
   <div id="admin-password-modal" class="no-print hidden fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4">
     <div class="bg-nr-card border border-nr-border rounded-2xl max-w-sm w-full p-6 shadow-2xl space-y-4">
       <div class="flex items-center gap-3">
@@ -1233,7 +1236,7 @@
       };
     }
 
-    const ADMIN_PASSCODE = '24111690';
+    const ADMIN_PASSCODE = '18111690';
     let isAdminUnlocked = false;
     let pendingProtectedCallback = null;
     let pendingProtectedTab = null;
@@ -1399,150 +1402,344 @@
       }
     }
 
-    async function pushStateToFirestore() {
-      if (isApplyingRemoteUpdate) return;
-      const payloadStr = JSON.stringify(state);
-      const updatedAt = new Date().toISOString();
-      let synced = false;
+    // ---------- COPIAS DE SEGURIDAD AUTOMÁTICAS (solo en este dispositivo) ----------
+    const SAFETY_BACKUP_KEY = 'neo_restore_safety_backups_v1';
+    let lastLocalSaveAt = 0;
 
-      // 1) Sincronización con Firebase Realtime Database (neoneo-a3ae5-default-rtdb.firebaseio.com)
-      if (window.firebaseRtdb && window.firebaseRtdbTools) {
+    function createSafetyBackup(reason) {
+      try {
+        const payload = JSON.stringify(state);
+        let list = [];
+        try { list = JSON.parse(localStorage.getItem(SAFETY_BACKUP_KEY) || '[]') || []; } catch (e) { list = []; }
+        if (list[0] && list[0].payload === payload) return; // ya existe una copia idéntica
+        list.unshift({ at: new Date().toISOString(), reason: reason || 'copia automática', payload });
+        list = list.slice(0, 3);
         try {
-          const { ref, set } = window.firebaseRtdbTools;
-          await set(ref(window.firebaseRtdb, 'neo_restore_app/main_state'), {
-            payload: payloadStr,
-            updatedAt
-          });
-          synced = true;
-        } catch (err) {
-          console.warn('No se pudo sincronizar con Realtime Database (se mantiene respaldo local):', err);
+          localStorage.setItem(SAFETY_BACKUP_KEY, JSON.stringify(list));
+        } catch (quotaErr) {
+          // Sin espacio: conserva solo la copia más reciente
+          try { localStorage.setItem(SAFETY_BACKUP_KEY, JSON.stringify(list.slice(0, 1))); } catch (e2) { /* se ignora */ }
         }
-      }
-
-      // 2) Sincronización con Cloud Firestore (si está activo)
-      if (window.firebaseDb && window.firebaseFirestoreTools) {
-        try {
-          const { doc, setDoc } = window.firebaseFirestoreTools;
-          const stateRef = doc(window.firebaseDb, 'neo_restore_app', 'main_state');
-          await setDoc(stateRef, {
-            payload: payloadStr,
-            updatedAt
-          });
-          synced = true;
-        } catch (err) {
-          console.warn('No se pudo sincronizar con Firestore (se mantiene respaldo local):', err);
-        }
-      }
-
-      if (synced) {
-        const now = new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
-        updateCloudBadge(`Firebase y Local ${now}`);
+      } catch (e) {
+        console.warn('No se pudo crear la copia de seguridad automática:', e);
       }
     }
 
-    window.initFirebaseCloudSync = async function() {
-      // A) Conexión con Firebase Realtime Database (neoneo-a3ae5)
-      if (window.firebaseRtdb && window.firebaseRtdbTools) {
-        try {
-          const { ref, get, set, onValue } = window.firebaseRtdbTools;
-          const rtdbRef = ref(window.firebaseRtdb, 'neo_restore_app/main_state');
-
-          const snapshot = await get(rtdbRef);
-          if (snapshot.exists() && snapshot.val() && snapshot.val().payload) {
-            const remoteState = JSON.parse(snapshot.val().payload);
-            if (remoteState && Array.isArray(remoteState.workers) && Array.isArray(remoteState.companies) && Array.isArray(remoteState.jobs)) {
-              isApplyingRemoteUpdate = true;
-              state = { schedules: [], schedDailyNotes: {}, ...remoteState };
-              normalizeMultiWorkerEntries();
-              localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-              refreshAllViews();
-              isApplyingRemoteUpdate = false;
-              updateCloudBadge('Sincronizado con Firebase');
-            }
-          } else {
-            await set(rtdbRef, {
-              payload: JSON.stringify(state),
-              updatedAt: new Date().toISOString()
-            });
-            updateCloudBadge('Firebase inicializado');
+    function restoreLatestSafetyBackup() {
+      let list = [];
+      try { list = JSON.parse(localStorage.getItem(SAFETY_BACKUP_KEY) || '[]') || []; } catch (e) { list = []; }
+      const currentPayload = JSON.stringify(state);
+      const target = list.find(b => b && b.payload && b.payload !== currentPayload);
+      if (!target) {
+        showToast('No hay una copia automática distinta al estado actual', 'error');
+        return;
+      }
+      const when = new Date(target.at).toLocaleString('es-ES');
+      openConfirmModal(
+        'Restaurar copia automática',
+        `Se volverá al estado guardado el ${when} (${target.reason}). El estado actual también se guardará como copia por si necesitas volver.`,
+        () => {
+          try {
+            const parsed = JSON.parse(target.payload);
+            createSafetyBackup('antes de restaurar copia automática');
+            state = { schedules: [], schedDailyNotes: {}, ...parsed };
+            saveState();
+            refreshAllViews();
+            showToast('↩ Copia automática restaurada');
+          } catch (err) {
+            console.error(err);
+            showToast('No se pudo restaurar la copia', 'error');
           }
-
-          onValue(rtdbRef, (snap) => {
-            if (!snap.exists() || !snap.val() || !snap.val().payload) return;
-            const incomingStr = snap.val().payload;
-            const currentStr = JSON.stringify(state);
-            if (incomingStr !== currentStr) {
-              try {
-                const parsed = JSON.parse(incomingStr);
-                isApplyingRemoteUpdate = true;
-                state = { schedules: [], schedDailyNotes: {}, ...parsed };
-                normalizeMultiWorkerEntries();
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-                refreshAllViews();
-                isApplyingRemoteUpdate = false;
-                const now = new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
-                updateCloudBadge(`Actualizado Firebase ${now}`);
-              } catch (e) {
-                isApplyingRemoteUpdate = false;
-              }
-            }
-          });
-        } catch (err) {
-          console.warn('Error al conectar listener de Firebase RTDB:', err);
         }
+      );
+    }
+
+    // ---------- SINCRONIZACIÓN CON FIREBASE: MERGE DE 3 VÍAS + TRANSACCIÓN ----------
+    // "syncBase" = último estado de la nube que ESTE dispositivo conoce. Al comparar
+    // base / local / nube se sabe qué cambió cada lado, así los cambios de varias
+    // personas (o hechos sin conexión) se combinan en vez de pisarse.
+    const SYNC_BASE_KEY = 'neo_restore_sync_base_v1';
+    const CLOUD_PATH = 'neo_restore_app/main_state';
+    let syncBase;                    // undefined = todavía no hay base conocida
+    let cloudSyncStarted = false;
+    let stateReady = false;          // true cuando loadState() ya cargó el estado local
+    let pushInFlight = false;
+    let pushQueued = false;
+    let lastCloudPayloadStr = '';
+    let deferredRemotePayload = null;
+
+    // Serialización con claves ordenadas: compara contenido, no el orden de las claves
+    function canon(v) {
+      if (Array.isArray(v)) return '[' + v.map(canon).join(',') + ']';
+      if (v && typeof v === 'object') {
+        return '{' + Object.keys(v).sort().filter(k => v[k] !== undefined)
+          .map(k => JSON.stringify(k) + ':' + canon(v[k])).join(',') + '}';
+      }
+      const s = JSON.stringify(v);
+      return s === undefined ? 'null' : s;
+    }
+    function isPlainObj(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
+    function cloneJSON(v) { return JSON.parse(JSON.stringify(v)); }
+
+    // Campo que identifica cada elemento de un arreglo de objetos (id, entryId o assignmentKey)
+    function arrayKeyField(arrays) {
+      const all = arrays.flat();
+      if (!all.length) return null;
+      for (const f of ['id', 'entryId', 'assignmentKey']) {
+        const okAll = all.every(x => isPlainObj(x) && x[f] !== undefined && x[f] !== null && x[f] !== '');
+        if (!okAll) continue;
+        const unique = arrays.every(arr => new Set(arr.map(x => x[f])).size === arr.length);
+        if (unique) return f;
+      }
+      return null;
+    }
+
+    // merge3(base, local, remote): conserva los cambios de ambos lados.
+    //  - lo que solo cambió un lado se toma de ese lado
+    //  - lo que cambiaron ambos se combina campo por campo / elemento por elemento
+    //  - si ambos cambiaron EL MISMO dato distinto, gana el local
+    //  - borrar vs editar: gana la edición (no se pierde trabajo)
+    function merge3(base, local, remote) {
+      if (canon(local) === canon(remote)) return local;
+      if (base !== undefined && canon(local) === canon(base)) return remote;
+      if (base !== undefined && canon(remote) === canon(base)) return local;
+
+      if (isPlainObj(local) && isPlainObj(remote)) {
+        const b = isPlainObj(base) ? base : {};
+        const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+        const out = {};
+        const keys = new Set([...Object.keys(remote), ...Object.keys(local)]);
+        for (const k of keys) {
+          const inL = has(local, k), inR = has(remote, k), inB = has(b, k);
+          if (inL && inR) {
+            out[k] = merge3(inB ? b[k] : undefined, local[k], remote[k]);
+          } else if (inL) {
+            if (inB && canon(local[k]) === canon(b[k])) continue;   // la nube lo borró y local no lo tocó
+            out[k] = local[k];
+          } else {
+            if (inB && canon(remote[k]) === canon(b[k])) continue;  // local lo borró y la nube no lo tocó
+            out[k] = remote[k];
+          }
+        }
+        return out;
       }
 
-      // B) Conexión con Cloud Firestore (si está activo)
-      if (window.firebaseDb && window.firebaseFirestoreTools) {
-        try {
-          const { doc, getDoc, setDoc, onSnapshot } = window.firebaseFirestoreTools;
-          const stateRef = doc(window.firebaseDb, 'neo_restore_app', 'main_state');
-
-          const snap = await getDoc(stateRef);
-          if (snap.exists() && snap.data().payload) {
-            const remoteState = JSON.parse(snap.data().payload);
-            if (remoteState && Array.isArray(remoteState.workers) && Array.isArray(remoteState.companies) && Array.isArray(remoteState.jobs)) {
-              isApplyingRemoteUpdate = true;
-              state = { schedules: [], schedDailyNotes: {}, ...remoteState };
-              normalizeMultiWorkerEntries();
-              localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-              refreshAllViews();
-              isApplyingRemoteUpdate = false;
-              updateCloudBadge('Sincronizado con Firebase');
+      if (Array.isArray(local) && Array.isArray(remote)) {
+        const bArr = Array.isArray(base) ? base : [];
+        const f = arrayKeyField([local, remote, bArr]);
+        if (f) {
+          const idx = arr => new Map(arr.map(x => [x[f], x]));
+          const L = idx(local), R = idx(remote), B = idx(bArr);
+          const order = [...remote.map(x => x[f]), ...local.map(x => x[f]).filter(id => !R.has(id))];
+          const out = [];
+          for (const id of order) {
+            const inL = L.has(id), inR = R.has(id), inB = B.has(id);
+            if (inL && inR) {
+              out.push(merge3(inB ? B.get(id) : undefined, L.get(id), R.get(id)));
+            } else if (inL) {
+              if (inB && canon(L.get(id)) === canon(B.get(id))) continue;
+              out.push(L.get(id));
+            } else {
+              if (inB && canon(R.get(id)) === canon(B.get(id))) continue;
+              out.push(R.get(id));
             }
-          } else {
-            await setDoc(stateRef, {
-              payload: JSON.stringify(state),
-              updatedAt: new Date().toISOString()
-            });
-            updateCloudBadge('Firebase inicializado');
           }
-
-          onSnapshot(stateRef, (docSnap) => {
-            if (!docSnap.exists() || !docSnap.data().payload) return;
-            const incomingStr = docSnap.data().payload;
-            const currentStr = JSON.stringify(state);
-            if (incomingStr !== currentStr) {
-              try {
-                const parsed = JSON.parse(incomingStr);
-                isApplyingRemoteUpdate = true;
-                state = { schedules: [], schedDailyNotes: {}, ...parsed };
-                normalizeMultiWorkerEntries();
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-                refreshAllViews();
-                isApplyingRemoteUpdate = false;
-                const now = new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
-                updateCloudBadge(`Actualizado Firebase ${now}`);
-              } catch (e) {
-                isApplyingRemoteUpdate = false;
-              }
-            }
-          });
-        } catch (err) {
-          console.warn('Error al conectar listener de Firestore:', err);
+          return out;
         }
+      }
+      return local; // conflicto en un valor simple o arreglo sin identificador: gana el local
+    }
+
+    function isValidRemoteState(s) {
+      return !!s && Array.isArray(s.workers) && Array.isArray(s.companies) && Array.isArray(s.jobs);
+    }
+    function withDefaults(s) { return { schedules: [], schedDailyNotes: {}, ...s }; }
+
+    function loadSyncBase() {
+      try {
+        const raw = localStorage.getItem(SYNC_BASE_KEY);
+        if (raw) {
+          const p = JSON.parse(raw);
+          if (isValidRemoteState(p)) return withDefaults(p);
+        }
+      } catch (e) { /* sin base: se usará unión segura */ }
+      return undefined;
+    }
+    function saveSyncBase(s) {
+      syncBase = cloneJSON(s); // copia profunda: la base nunca debe compartir objetos con `state`
+      try { localStorage.setItem(SYNC_BASE_KEY, JSON.stringify(syncBase)); }
+      catch (e) { console.warn('No se pudo guardar la base de sincronización:', e); }
+    }
+
+    // Aplica un estado a la app. try/finally garantiza que la bandera SIEMPRE se libera.
+    function applyStateLocally(newState) {
+      createSafetyBackup('antes de aplicar datos de Firebase');
+      isApplyingRemoteUpdate = true;
+      try {
+        state = withDefaults(newState);
+        normalizeMultiWorkerEntries();
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        refreshAllViews();
+      } catch (err) {
+        console.error('Error aplicando datos de Firebase:', err);
+      } finally {
+        isApplyingRemoteUpdate = false;
+      }
+    }
+
+    function nowLabel() {
+      return new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+    }
+    function schedulePush(delay) {
+      clearTimeout(cloudSyncDebounceTimer);
+      cloudSyncDebounceTimer = setTimeout(pushStateToFirestore, delay);
+    }
+
+    // Llegó un estado de la nube: se COMBINA con lo local (no lo reemplaza)
+    function handleRemoteState(remoteRaw) {
+      const remote = withDefaults(remoteRaw);
+      const merged = merge3(syncBase, state, remote);
+      saveSyncBase(remote);
+      if (canon(merged) !== canon(state)) {
+        applyStateLocally(merged);
+        updateCloudBadge(`Actualizado Firebase ${nowLabel()}`);
+      } else {
+        updateCloudBadge('Sincronizado con Firebase');
+      }
+      // Si local tiene cambios que la nube aún no tiene (p. ej. hechos sin conexión), se suben
+      if (canon(state) !== canon(remote)) schedulePush(300);
+    }
+
+    function processRemotePayload(str) {
+      if (pushInFlight) { deferredRemotePayload = str; return; } // se procesa al terminar el push
+      if (str === lastCloudPayloadStr) return;                    // eco de nuestro propio guardado
+      let remote;
+      try { remote = JSON.parse(str); } catch (e) { return; }
+      if (!isValidRemoteState(remote)) return;
+      lastCloudPayloadStr = str;
+      handleRemoteState(remote);
+    }
+
+    // Sube los cambios con una TRANSACCIÓN: Firebase compara con el valor actual del
+    // servidor y, si alguien escribió antes, vuelve a ejecutar el merge con el dato nuevo.
+    async function pushStateToFirestore() {
+      if (isApplyingRemoteUpdate || !cloudSyncStarted) return;
+      const tools = window.firebaseRtdbTools;
+      if (!window.firebaseRtdb || !tools || !tools.runTransaction) return;
+      if (pushInFlight) { pushQueued = true; return; }
+      if (syncBase !== undefined && canon(state) === canon(syncBase)) {
+        updateCloudBadge('Sincronizado con Firebase');
+        return; // nada nuevo que subir
+      }
+
+      pushInFlight = true;
+      let localUsed = null;
+      try {
+        const result = await tools.runTransaction(
+          tools.ref(window.firebaseRtdb, CLOUD_PATH),
+          (current) => {
+            localUsed = cloneJSON(state);
+            let remote = null;
+            if (current && typeof current.payload === 'string') {
+              try { remote = JSON.parse(current.payload); } catch (e) { remote = null; }
+            }
+            const merged = isValidRemoteState(remote)
+              ? merge3(syncBase, localUsed, withDefaults(remote))
+              : localUsed;
+            return { payload: JSON.stringify(merged), updatedAt: new Date().toISOString() };
+          },
+          { applyLocally: false }
+        );
+
+        if (result.committed) {
+          const payload = result.snapshot.val().payload;
+          lastCloudPayloadStr = payload;
+          const committed = withDefaults(JSON.parse(payload));
+          const editedDuringPush = canon(state) !== canon(localUsed);
+          // Local final = lo que había al subir + ediciones hechas durante la subida + lo que trajo la nube
+          const newLocal = merge3(localUsed, state, committed);
+          saveSyncBase(committed);
+          if (canon(newLocal) !== canon(state)) applyStateLocally(newLocal);
+          updateCloudBadge(`Firebase y Local ${nowLabel()}`);
+          if (editedDuringPush) pushQueued = true;
+        }
+      } catch (err) {
+        console.warn('No se pudo sincronizar con Firebase (se mantiene respaldo local):', err);
+        updateCloudBadge('Sin conexión: guardado solo en este dispositivo');
+        pushQueued = true;
+      } finally {
+        pushInFlight = false;
+        if (deferredRemotePayload !== null) {
+          const p = deferredRemotePayload;
+          deferredRemotePayload = null;
+          processRemotePayload(p);
+        }
+        if (pushQueued) { pushQueued = false; schedulePush(1500); }
+      }
+    }
+
+    // Idempotente: se puede llamar desde el módulo de Firebase y desde DOMContentLoaded.
+    // Solo arranca cuando Firebase YA cargó Y el estado local YA se cargó (loadState).
+    window.initFirebaseCloudSync = function() {
+      if (cloudSyncStarted || !stateReady) return;
+      if (!window.firebaseRtdb || !window.firebaseRtdbTools) return;
+      cloudSyncStarted = true;
+      syncBase = loadSyncBase();
+      try {
+        const { ref, onValue } = window.firebaseRtdbTools;
+        onValue(
+          ref(window.firebaseRtdb, CLOUD_PATH),
+          (snap) => {
+            const val = snap.exists() ? snap.val() : null;
+            if (!val || typeof val.payload !== 'string') {
+              // La nube está vacía: se sube el estado local como punto de partida
+              syncBase = undefined;
+              schedulePush(0);
+              return;
+            }
+            processRemotePayload(val.payload);
+          },
+          (err) => {
+            console.warn('Firebase rechazó la lectura (revisa las reglas):', err);
+            updateCloudBadge('Sin acceso a Firebase');
+          }
+        );
+      } catch (err) {
+        cloudSyncStarted = false;
+        console.warn('Error al conectar listener de Firebase RTDB:', err);
       }
     };
+
+    // ---------- MÓVIL: subir al salir de la app y re-sincronizar al volver ----------
+    // Los navegadores del teléfono congelan la página al cambiar de app o bloquear la
+    // pantalla; un guardado con espera de 600 ms puede no llegar a subirse.
+    function flushPendingPush() {
+      if (!cloudSyncStarted) return;
+      clearTimeout(cloudSyncDebounceTimer);
+      pushStateToFirestore();
+    }
+
+    // Al volver a la app / recuperar internet: lee la nube a la fuerza y sube lo pendiente
+    async function resyncFromCloud() {
+      if (!cloudSyncStarted || pushInFlight) return;
+      try {
+        const { ref, get } = window.firebaseRtdbTools;
+        const snap = await get(ref(window.firebaseRtdb, CLOUD_PATH));
+        const val = snap.exists() ? snap.val() : null;
+        if (val && typeof val.payload === 'string') processRemotePayload(val.payload);
+      } catch (err) {
+        console.warn('No se pudo re-sincronizar:', err);
+      }
+      if (syncBase === undefined || canon(state) !== canon(syncBase)) schedulePush(0);
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushPendingPush();
+      else resyncFromCloud();
+    });
+    window.addEventListener('pagehide', flushPendingPush);
+    window.addEventListener('online', resyncFromCloud);
+    window.addEventListener('focus', resyncFromCloud);
 
     // Asegura que cada asignación tenga un assignmentKey único para permitir múltiples entradas del mismo trabajador
     function normalizeMultiWorkerEntries() {
@@ -1557,6 +1754,16 @@
         });
         if (!Array.isArray(job.specialTasks)) job.specialTasks = [];
       });
+
+      // Trabajos existentes antes del lunch automático: se conservan tal cual (modo manual)
+      if (!state._payrollLunchAutoMigrated) {
+        state.jobs.forEach(job => {
+          (job.assignments || []).forEach(asg => {
+            if (!asg.lunchMode) asg.lunchMode = 'manual';
+          });
+        });
+        state._payrollLunchAutoMigrated = true;
+      }
 
       if (!Array.isArray(state.schedules)) state.schedules = [];
       state.schedules.forEach((sched, sIdx) => {
@@ -1580,6 +1787,7 @@
           statusEl.textContent = `Guardado ${now}`;
         }
         if (!isApplyingRemoteUpdate) {
+          lastLocalSaveAt = Date.now();
           clearTimeout(cloudSyncDebounceTimer);
           cloudSyncDebounceTimer = setTimeout(() => {
             pushStateToFirestore();
@@ -1720,12 +1928,22 @@
       return [];
     }
 
+    // Lunch automático: si el turno pasa de 6 horas se descuentan 30 min al rate base
+    const LUNCH_AUTO_THRESHOLD_HOURS = 6;
+    const LUNCH_AUTO_HOURS = 0.5;
+
+    // Rate base del trabajador en este trabajo. El rate flat predomina sobre todo (empresa y labores).
+    function getAssignmentBaseRate(asg, worker, companyId) {
+      const isFlat = Boolean(worker && worker.hasFlatRate);
+      return isFlat
+        ? (Number(worker.flatRate) || 0)
+        : (Number(asg.baseHourlyRate) || getWorkerDefaultRateForCompany(worker, companyId));
+    }
+
     function calculateAssignmentBreakdown(asg, worker, companyId, specialTasks = [], allAssignments = []) {
       const totalHours = Math.max(0, Number(asg.totalShiftHours) || 0);
       const isFlat = Boolean(worker && worker.hasFlatRate);
-      const baseRate = isFlat
-        ? (Number(worker.flatRate) || 0)
-        : (Number(asg.baseHourlyRate) || getWorkerDefaultRateForCompany(worker, companyId));
+      const baseRate = getAssignmentBaseRate(asg, worker, companyId);
 
       const workerSpecials = getMatchingSpecialTasksForAssignment(asg, allAssignments, specialTasks)
         .filter(st => (Number(st.hours) || 0) > 0);
@@ -1758,14 +1976,22 @@
       }
 
       const grossLaborPay = lines.reduce((acc, l) => acc + l.subtotal, 0);
-      const lunchAmount = Math.max(0, Number(asg.lunchDeduction) || 0);
+      // Lunch: automático (0.5 h × rate base si el turno > 6 h) salvo que se haya editado a mano.
+      // Los trabajos anteriores a esta función quedan en modo manual y conservan su valor.
+      const lunchIsManual = asg.lunchMode === 'manual';
+      const autoLunchAmount = totalHours > LUNCH_AUTO_THRESHOLD_HOURS
+        ? Math.round(LUNCH_AUTO_HOURS * baseRate * 100) / 100
+        : 0;
+      const lunchAmount = lunchIsManual
+        ? Math.max(0, Number(asg.lunchDeduction) || 0)
+        : autoLunchAmount;
       const hasLunch = lunchAmount > 0;
       const lunchHoursEquiv = baseRate > 0 ? (lunchAmount / baseRate) : 0;
       const netHours = Math.max(0, Math.round((totalHours - lunchHoursEquiv) * 100) / 100);
       const netLaborPay = Math.max(0, Math.round((grossLaborPay - lunchAmount) * 100) / 100);
 
       const travelHours = Math.max(0, Number(asg.travelHours) || 0);
-      const travelRate = isFlat ? baseRate : (Number(worker?.baseRate) || baseRate);
+      const travelRate = baseRate; // el travel se paga al rate base (flat si aplica)
       const travelPay = Math.round(travelHours * travelRate * 100) / 100;
       const carPay = asg.isDriver ? Math.max(0, Number(asg.carPay) || 0) : 0;
       const otherPay = Math.max(0, Number(asg.otherPay) || 0);
@@ -1779,6 +2005,8 @@
         lines,
         grossLaborPay,
         lunchAmount,
+        lunchIsManual,
+        autoLunchAmount,
         hasLunch,
         netLaborPay,
         travelHours,
@@ -2238,6 +2466,7 @@
         }
       });
       renderModalJobWorkers();
+      renderModalSpecialTasks();
       updateJobLivePreview();
     }
 
@@ -2258,6 +2487,7 @@
         totalShiftHours: existingCount > 0 ? 4 : jobHrs,
         baseHourlyRate: getWorkerDefaultRateForCompany(wrk, compId),
         lunchDeduction: 0,
+        lunchMode: 'auto',
         isDriver: false,
         carPay: 0,
         travelHours: 0,
@@ -2292,9 +2522,44 @@
       if (field === 'isDriver') {
         item.isDriver = Boolean(value);
         if (!item.isDriver) item.carPay = 0;
+      } else if (field === 'lunchDeduction') {
+        item.lunchDeduction = Math.max(0, Number(value) || 0);
+        item.lunchMode = 'manual';
       } else {
         item[field] = Math.max(0, Number(value) || 0);
       }
+      refreshJobLunchControl(index);
+      updateJobLivePreview();
+    }
+
+    // Actualiza el campo y la nota del lunch (sin volver a dibujar todo el formulario)
+    function refreshJobLunchControl(index) {
+      const asg = modalJobWorkers[index];
+      if (!asg) return;
+      const compId = document.getElementById('job-company')?.value;
+      const wrk = state.workers.find(w => w.id === asg.workerId);
+      const b = calculateAssignmentBreakdown(asg, wrk, compId, modalSpecialTasks, modalJobWorkers);
+      const input = document.getElementById(`asg-lunch-${index}`);
+      const hint = document.getElementById(`asg-lunch-hint-${index}`);
+      if (input && !b.lunchIsManual) input.value = b.lunchAmount;
+      if (hint) hint.innerHTML = getJobLunchHintHtml(index, b);
+    }
+
+    function getJobLunchHintHtml(index, b) {
+      if (b.lunchIsManual) {
+        return `<button type="button" onclick="resetJobWorkerLunchAuto(${index})" class="text-[10px] font-bold text-sky-300 hover:text-sky-200">↺ Volver a Auto</button>`;
+      }
+      return b.totalHours > LUNCH_AUTO_THRESHOLD_HOURS
+        ? `Auto: ${LUNCH_AUTO_HOURS} h × ${formatMoney(b.baseRate)}`
+        : `Auto: sin lunch (${LUNCH_AUTO_THRESHOLD_HOURS} h o menos)`;
+    }
+
+    function resetJobWorkerLunchAuto(index) {
+      const asg = modalJobWorkers[index];
+      if (!asg) return;
+      asg.lunchMode = 'auto';
+      asg.lunchDeduction = 0;
+      refreshJobLunchControl(index);
       updateJobLivePreview();
     }
 
@@ -2317,6 +2582,8 @@
           .filter(x => x.m.workerId === asg.workerId);
         const occurrenceNum = sameWorkerIndices.findIndex(x => x.i === idx) + 1;
         const totalOccurrences = sameWorkerIndices.length;
+        const rowB = calculateAssignmentBreakdown(asg, wrk, compId, modalSpecialTasks, modalJobWorkers);
+        const lunchShown = rowB.lunchIsManual ? (Number(asg.lunchDeduction) || 0) : rowB.lunchAmount;
 
         return `
           <div class="bg-nr-card border ${totalOccurrences > 1 ? 'border-purple-500/50' : 'border-nr-border'} rounded-xl p-3 space-y-2.5">
@@ -2339,22 +2606,23 @@
               </div>
               <div>
                 <label class="block text-[10px] text-rose-300 mb-0.5">Lunch ($)</label>
-                <input type="number" step="0.01" min="0" value="${Number(asg.lunchDeduction) || 0}" oninput="updateJobWorkerField(${idx}, 'lunchDeduction', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+                <input type="number" id="asg-lunch-${idx}" step="0.01" min="0" value="${lunchShown}" oninput="updateJobWorkerField(${idx}, 'lunchDeduction', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+                <div id="asg-lunch-hint-${idx}" class="text-[10px] text-slate-400 mt-0.5">${getJobLunchHintHtml(idx, rowB)}</div>
               </div>
               <div>
                 <label class="block text-[10px] text-amber-300 mb-0.5">Travel (hrs)</label>
-                <input type="number" step="0.25" min="0" value="${Number(asg.travelHours) || 0}" oninput="updateJobWorkerField(${idx}, 'travelHours', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+                <input type="number" step="0.25" min="0" value="${Number(asg.travelHours) > 0 ? Number(asg.travelHours) : ''}" placeholder="0" oninput="updateJobWorkerField(${idx}, 'travelHours', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
               </div>
               <div>
                 <label class="block text-[10px] text-cyan-300 mb-0.5">Auto ($)</label>
                 <div class="flex items-center gap-1">
                   <input type="checkbox" ${asg.isDriver ? 'checked' : ''} onchange="updateJobWorkerField(${idx}, 'isDriver', this.checked)" class="accent-cyan-400" title="Driver / Auto" />
-                  <input type="number" step="0.01" min="0" value="${Number(asg.carPay) || 0}" oninput="updateJobWorkerField(${idx}, 'carPay', this.value)" class="w-full px-2 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+                  <input type="number" step="0.01" min="0" value="${Number(asg.carPay) > 0 ? Number(asg.carPay) : ''}" placeholder="0" oninput="updateJobWorkerField(${idx}, 'carPay', this.value)" class="w-full px-2 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
                 </div>
               </div>
               <div>
                 <label class="block text-[10px] text-emerald-300 mb-0.5">Otro ($)</label>
-                <input type="number" step="0.01" min="0" value="${Number(asg.otherPay) || 0}" oninput="updateJobWorkerField(${idx}, 'otherPay', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+                <input type="number" step="0.01" min="0" value="${Number(asg.otherPay) > 0 ? Number(asg.otherPay) : ''}" placeholder="0" oninput="updateJobWorkerField(${idx}, 'otherPay', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
               </div>
             </div>
           </div>
@@ -2362,16 +2630,32 @@
       }).join('');
     }
 
+    // Labores definidas para la empresa seleccionada (Empresas > labores y rate)
+    function getModalCompanyLabors() {
+      const compId = document.getElementById('job-company')?.value;
+      const comp = state.companies.find(c => c.id === compId);
+      return (comp && Array.isArray(comp.tasks)) ? comp.tasks.filter(t => t && String(t.name || '').trim()) : [];
+    }
+
+    function findModalCompanyLaborByName(name) {
+      const n = String(name || '').trim().toLowerCase();
+      if (!n) return null;
+      return getModalCompanyLabors().find(t => String(t.name).trim().toLowerCase() === n) || null;
+    }
+
     function addJobSpecialTaskRow() {
       const firstEntry = modalJobWorkers[0];
       const defaultWorkerId = firstEntry ? firstEntry.workerId : (state.workers[0]?.id || '');
       const defaultAssignmentKey = firstEntry ? firstEntry.assignmentKey : '';
+      // Si la empresa tiene más de una labor, sugiere la primera labor distinta a la regular
+      const labors = getModalCompanyLabors();
+      const suggested = labors.length > 1 ? labors[1] : null;
       modalSpecialTasks.push({
         assignmentKey: defaultAssignmentKey,
         workerId: defaultWorkerId,
-        taskName: 'Labor Especial',
+        taskName: suggested ? suggested.name : 'Labor Especial',
         hours: 2,
-        rate: 25
+        rate: suggested ? (Number(suggested.rate) || 25) : 25
       });
       renderModalSpecialTasks();
       updateJobLivePreview();
@@ -2395,7 +2679,57 @@
       } else {
         st[field] = Math.max(0, Number(val) || 0);
       }
+      refreshJobSpecialTaskHint(idx);
       updateJobLivePreview();
+    }
+
+    // Al elegir/escribir una labor de la empresa, se carga su rate (sigue siendo editable)
+    function applyCompanyLaborToSpecialTask(idx, name) {
+      const st = modalSpecialTasks[idx];
+      if (!st) return;
+      const labor = findModalCompanyLaborByName(name);
+      if (labor) {
+        st.taskName = labor.name;
+        st.rate = Number(labor.rate) || 0;
+        const rateInput = document.getElementById(`st-rate-${idx}`);
+        const nameInput = document.getElementById(`st-name-${idx}`);
+        if (rateInput) rateInput.value = st.rate;
+        if (nameInput) nameInput.value = st.taskName;
+      }
+      refreshJobSpecialTaskHint(idx);
+      updateJobLivePreview();
+    }
+
+    function resetJobSpecialTaskRate(idx) {
+      const st = modalSpecialTasks[idx];
+      const labor = st ? findModalCompanyLaborByName(st.taskName) : null;
+      if (!st || !labor) return;
+      st.rate = Number(labor.rate) || 0;
+      const rateInput = document.getElementById(`st-rate-${idx}`);
+      if (rateInput) rateInput.value = st.rate;
+      refreshJobSpecialTaskHint(idx);
+      updateJobLivePreview();
+    }
+
+    function getJobSpecialTaskHintHtml(idx) {
+      const st = modalSpecialTasks[idx];
+      if (!st) return '';
+      const wrk = state.workers.find(w => w.id === st.workerId);
+      if (wrk && wrk.hasFlatRate) {
+        return `<span class="text-purple-300">Rate flat ${formatMoney(wrk.flatRate)}/h: el flat predomina</span>`;
+      }
+      const labor = findModalCompanyLaborByName(st.taskName);
+      if (!labor) return '';
+      const companyRate = Number(labor.rate) || 0;
+      if (Math.abs(companyRate - (Number(st.rate) || 0)) < 0.005) {
+        return `<span class="text-slate-400">Rate de la empresa</span>`;
+      }
+      return `<button type="button" onclick="resetJobSpecialTaskRate(${idx})" class="font-bold text-sky-300 hover:text-sky-200">↺ Empresa ${formatMoney(companyRate)}/h</button>`;
+    }
+
+    function refreshJobSpecialTaskHint(idx) {
+      const hint = document.getElementById(`st-hint-${idx}`);
+      if (hint) hint.innerHTML = getJobSpecialTaskHintHtml(idx);
     }
 
     function renderModalSpecialTasks() {
@@ -2417,22 +2751,29 @@
           }).join('')
         : state.workers.map(w => `<option value="::${escapeHtml(w.id)}">${escapeHtml(w.name)}</option>`).join('');
 
-      container.innerHTML = modalSpecialTasks.map((st, idx) => {
+      const laborOptions = getModalCompanyLabors()
+        .map(t => `<option value="${escapeHtml(t.name)}">${escapeHtml(t.name)} · ${formatMoney(Number(t.rate) || 0)}/h</option>`)
+        .join('');
+
+      container.innerHTML = `<datalist id="job-labor-options">${laborOptions}</datalist>` + modalSpecialTasks.map((st, idx) => {
+        const stWrk = state.workers.find(w => w.id === st.workerId);
+        const stFlat = Boolean(stWrk && stWrk.hasFlatRate);
         return `
-          <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-nr-card border border-nr-border rounded-xl p-2.5 text-xs">
-            <div class="sm:col-span-4">
-              <select onchange="updateJobSpecialTaskField(${idx}, 'entrySelect', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white">
+          <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-start bg-nr-card border border-nr-border rounded-xl p-2.5 text-xs">
+            <div class="sm:col-span-3">
+              <select onchange="updateJobSpecialTaskField(${idx}, 'entrySelect', this.value); renderModalSpecialTasks();" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white">
                 ${entryOptions}
               </select>
             </div>
             <div class="sm:col-span-3">
-              <input type="text" value="${escapeHtml(st.taskName || '')}" placeholder="Labor (ej. Blasting)" oninput="updateJobSpecialTaskField(${idx}, 'taskName', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+              <input type="text" id="st-name-${idx}" list="job-labor-options" value="${escapeHtml(st.taskName || '')}" placeholder="Labor (elige o escribe)" oninput="updateJobSpecialTaskField(${idx}, 'taskName', this.value)" onchange="applyCompanyLaborToSpecialTask(${idx}, this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
             </div>
             <div class="sm:col-span-2">
               <input type="number" step="0.25" min="0" value="${Number(st.hours) || 0}" placeholder="Horas" oninput="updateJobSpecialTaskField(${idx}, 'hours', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
             </div>
-            <div class="sm:col-span-2">
-              <input type="number" step="0.01" min="0" value="${Number(st.rate) || 0}" placeholder="Rate $/h" oninput="updateJobSpecialTaskField(${idx}, 'rate', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+            <div class="sm:col-span-3">
+              <input type="number" id="st-rate-${idx}" step="0.01" min="0" value="${Number(st.rate) || 0}" ${stFlat ? 'disabled' : ''} placeholder="Rate $/h" oninput="updateJobSpecialTaskField(${idx}, 'rate', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white ${stFlat ? 'opacity-60' : ''}" />
+              <div id="st-hint-${idx}" class="text-[10px] mt-0.5">${getJobSpecialTaskHintHtml(idx)}</div>
             </div>
             <div class="sm:col-span-1 text-right">
               <button type="button" onclick="removeJobSpecialTaskRow(${idx})" class="text-red-400 hover:text-red-300 font-bold">✕</button>
@@ -2686,7 +3027,8 @@
           name,
           count: 0,
           totalHours: 0,
-          anyDriver: false
+          anyDriver: false,
+          inactive: Boolean(wrkObj && wrkObj.inactive)
         };
         cur.count += 1;
         cur.totalHours += slotHrs;
@@ -2748,7 +3090,7 @@
           const multBadge = ws.count > 1 ? ` <span class="px-1.5 py-0.2 rounded bg-purple-500/30 text-purple-200 font-extrabold">x${ws.count}</span>` : '';
           return `
             <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-nr-card border border-nr-border text-xs font-semibold text-white">
-              ${ws.anyDriver ? '🚗' : '👷'} ${escapeHtml(ws.name)}${multBadge}<span class="text-emerald-300 text-[10px]">${hrsText}</span>
+              ${ws.anyDriver ? '🚗' : '👷'} ${escapeHtml(ws.name)}${multBadge}${ws.inactive ? ' <span class="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-extrabold">⚠ No disponible</span>' : ''}<span class="text-emerald-300 text-[10px]">${hrsText}</span>
             </span>
           `;
         }).join('');
@@ -2900,7 +3242,7 @@
         compSel.innerHTML = state.companies.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
       }
       if (addWrkSel) {
-        addWrkSel.innerHTML = state.workers.map(w => `<option value="${w.id}">${escapeHtml(w.name)}</option>`).join('');
+        addWrkSel.innerHTML = state.workers.filter(w => !w.inactive).map(w => `<option value="${w.id}">${escapeHtml(w.name)}</option>`).join('');
       }
 
       if (schedId) {
@@ -2990,14 +3332,14 @@
       const addWrkSel = document.getElementById('sched-add-worker-select');
       if (addWrkSel) {
         const prevVal = addWrkSel.value;
-        addWrkSel.innerHTML = state.workers.map(w => {
+        addWrkSel.innerHTML = state.workers.filter(w => !w.inactive).map(w => {
           const isBusy = Boolean(busyMap[w.id]);
           return `<option value="${w.id}">${isBusy ? '⚠ ' : ''}${escapeHtml(w.name)}${isBusy ? ' — No disponible (ya en otro trabajo)' : ''}</option>`;
         }).join('');
-        if (prevVal && state.workers.some(w => w.id === prevVal)) addWrkSel.value = prevVal;
+        if (prevVal && state.workers.some(w => w.id === prevVal && !w.inactive)) addWrkSel.value = prevVal;
       }
 
-      checklistEl.innerHTML = state.workers.map(w => {
+      checklistEl.innerHTML = state.workers.filter(w => !w.inactive).map(w => {
         const checked = modalScheduleSlots.some(s => s.workerId === w.id);
         const busyList = busyMap[w.id] || [];
         const isBusy = busyList.length > 0;
@@ -3099,6 +3441,7 @@
             <div class="flex items-center gap-2">
               <span class="font-bold text-white">${escapeHtml(name)}</span>
               ${sameCount > 1 ? `<span class="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 text-[10px] font-extrabold">#${occ}</span>` : ''}
+              ${wrk && wrk.inactive ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-extrabold">⚠ No disponible</span>` : ''}
               ${slotBusy.length > 0 ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-extrabold" title="${escapeHtml(slotBusy.join(' | '))}">⚠ No disponible: ya en ${escapeHtml(slotBusy[0])}${slotBusy.length > 1 ? ` +${slotBusy.length - 1}` : ''}</span>` : ''}
             </div>
             <div class="flex items-center gap-2">
@@ -3398,6 +3741,7 @@
     }
 
     function transferSingleScheduleToJob(schedId) {
+      createSafetyBackup('antes de pasar a nómina');
       const sched = (state.schedules || []).find(s => s.id === schedId);
       if (!sched) return;
       const newJob = buildJobFromSchedule(sched);
@@ -3413,6 +3757,7 @@
     }
 
     function saveScheduleAndTransferNow() {
+      createSafetyBackup('antes de pasar a nómina');
       const data = collectScheduleFormData();
       const existingIdx = (state.schedules || []).findIndex(s => s.id === data.id);
       if (existingIdx >= 0) {
@@ -3443,6 +3788,7 @@
     }
 
     function transferAllDaySchedulesToJobs() {
+      createSafetyBackup('antes de pasar a nómina');
       const items = (state.schedules || []).filter(s => s.date === schedSelectedDateStr && !s.transferredJobId);
       if (items.length === 0) {
         showToast('No hay turnos pendientes de transferir en este día');
@@ -3526,6 +3872,15 @@
       showToast('✅ Trabajador guardado');
     }
 
+    function toggleWorkerInactive(workerId) {
+      const w = state.workers.find(x => x.id === workerId);
+      if (!w) return;
+      w.inactive = !w.inactive;
+      saveState();
+      refreshAllViews();
+      showToast(w.inactive ? `⏸ ${w.name} quedó inactivo` : `✅ ${w.name} quedó activo`);
+    }
+
     function confirmDeleteWorker(workerId) {
       openConfirmModal('Eliminar Trabajador', '¿Deseas eliminar este trabajador de la lista?', () => {
         state.workers = state.workers.filter(w => w.id !== workerId);
@@ -3541,11 +3896,12 @@
       if (cntEl) cntEl.textContent = state.workers.length;
       if (!listEl) return;
 
-      const sorted = [...state.workers].sort((a, b) => a.name.localeCompare(b.name));
+      const sorted = [...state.workers].sort((a, b) =>
+        (Number(Boolean(a.inactive)) - Number(Boolean(b.inactive))) || a.name.localeCompare(b.name));
       listEl.innerHTML = sorted.map(w => `
-        <div class="bg-nr-elevated/60 border border-nr-border rounded-xl p-3.5 flex items-center justify-between gap-2">
+        <div class="bg-nr-elevated/60 border border-nr-border rounded-xl p-3.5 flex items-center justify-between gap-2 ${w.inactive ? 'opacity-60' : ''}">
           <div>
-            <div class="text-xs font-extrabold text-white">${escapeHtml(w.name)}</div>
+            <div class="text-xs font-extrabold text-white">${escapeHtml(w.name)}${w.inactive ? ' <span class="ml-1 px-1.5 py-0.5 rounded bg-slate-600/40 border border-slate-500/50 text-slate-300 text-[10px] font-extrabold">Inactivo</span>' : ''}</div>
             <div class="text-[11px] text-slate-400 mt-0.5">
               ${w.hasFlatRate
                 ? `<span class="text-purple-300 font-bold">Rate Flat: ${formatMoney(w.flatRate)}/h</span>`
@@ -3553,6 +3909,7 @@
             </div>
           </div>
           <div class="flex items-center gap-1.5">
+            <button type="button" onclick="toggleWorkerInactive('${w.id}')" class="px-2.5 py-1 rounded-lg bg-nr-card hover:bg-slate-800 border border-nr-border text-[11px] font-bold ${w.inactive ? 'text-emerald-400' : 'text-amber-300'}">${w.inactive ? 'Activar' : 'Inactivar'}</button>
             <button type="button" onclick="editWorker('${w.id}')" class="px-2.5 py-1 rounded-lg bg-nr-card hover:bg-slate-800 border border-nr-border text-[11px] font-bold text-nr-blueBright">Editar</button>
             <button type="button" onclick="confirmDeleteWorker('${w.id}')" class="px-2.5 py-1 rounded-lg bg-nr-card hover:bg-red-950 border border-nr-border text-[11px] font-bold text-red-400">Borrar</button>
           </div>
@@ -4230,6 +4587,7 @@
 
     window.addEventListener('DOMContentLoaded', () => {
       loadState();
+      stateReady = true;
       restoreLastViewedDays();
       resetCompanyForm();
       updateLockUI();
@@ -4244,7 +4602,7 @@
   <!-- FIREBASE SDK & REALTIME DATABASE SYNC (neoneo-a3ae5) -->
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
-    import { getDatabase, ref, get, set, onValue } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js";
+    import { getDatabase, ref, get, set, onValue, runTransaction } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js";
 
     const firebaseConfig = {
       apiKey: "AIzaSyC2yXP5SoM4dI1u6HWvJANiPbZciwu4DRg",
@@ -4261,7 +4619,7 @@
 
     window.firebaseApp = app;
     window.firebaseRtdb = rtdb;
-    window.firebaseRtdbTools = { ref, get, set, onValue };
+    window.firebaseRtdbTools = { ref, get, set, onValue, runTransaction };
 
     if (typeof window.initFirebaseCloudSync === 'function') {
       window.initFirebaseCloudSync();
